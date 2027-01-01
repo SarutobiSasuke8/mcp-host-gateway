@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -16,7 +17,7 @@ import { silentLogger } from "../src/log.js";
 import { TokenBucketLimiter } from "../src/rate/index.js";
 
 /**
- * End to end against the real JobScout MCP server (jobscout-mcp, pinned by git SHA in
+ * End to end against the real JobScout MCP server (jobscout-mcp v0.3.1, pinned in
  * devDependencies), driven through the gateway by the official MCP TypeScript client.
  *
  * Offline: every JobScout provider is disabled by default and JobSpy is forced off in hosted
@@ -25,6 +26,10 @@ import { TokenBucketLimiter } from "../src/rate/index.js";
  */
 const JOBSCOUT_HTTP = fileURLToPath(new URL("../../node_modules/@sarutobi-sasuke/jobscout-mcp/dist/src/http-server.js", import.meta.url));
 const FREE = "e2e-free-token-0123456789";
+const SEARCH_UI = "ui://jobscout/search.html";
+const APP_MIME = "text/html;profile=mcp-app";
+const APP_EXTENSION = "io.modelcontextprotocol/ui";
+const RESTRICTED = "e2e-restricted-token-0123456789";
 const PAID = "e2e-paid-token-0123456789";
 const ALL_TOOLS = [
   "jobscout_list_sources",
@@ -45,7 +50,7 @@ async function freePort(): Promise<number> {
   });
 }
 
-async function startJobScout(): Promise<{ child: ChildProcess; url: string; stop(): Promise<void> }> {
+async function startJobScout(fixtureFeed?: string): Promise<{ child: ChildProcess; url: string; stop(): Promise<void> }> {
   const port = await freePort();
   const dead = "http://127.0.0.1:9/";
   const child = spawn(process.execPath, [JOBSCOUT_HTTP], {
@@ -55,8 +60,10 @@ async function startJobScout(): Promise<{ child: ChildProcess; url: string; stop
       PORT: String(port),
       HOST: "127.0.0.1",
       JOBSCOUT_ENABLE_JOBSPY: "false",
+      JOBSCOUT_ENABLE_MCP_APPS: "true",
       HIMALAYAS_MCP_URL: dead,
-      WWR_RSS_URL: dead,
+      JOBSCOUT_ENABLE_WEWORKREMOTELY: fixtureFeed ? "true" : "false",
+      WWR_RSS_URL: fixtureFeed ?? dead,
       REMOTEOK_API_URL: dead,
       LENNYSJOBS_ENDPOINT: dead,
     },
@@ -110,16 +117,16 @@ void test("e2e: official MCP client through the gateway to the real JobScout HTT
       listen: { host: "127.0.0.1", port: 0 },
       auth: { mode: "static", tokens_env: "GATEWAY_STATIC_TOKENS" },
       upstreams: {
-        jobscout: { url: jobscout.url, tools_allow: ALL_TOOLS, prompts_allow: ["jobscout_setup", "jobscout_find_jobs"], timeout_ms: 20_000 },
+        jobscout: { url: jobscout.url, tools_allow: ALL_TOOLS, prompts_allow: ["jobscout_setup", "jobscout_find_jobs"], resources_allow: ["ui://jobscout/"], timeout_ms: 20_000 },
       },
       entitlements: {
-        free: { upstreams: ["jobscout"], rpm: 8, tools: { jobscout: ["jobscout_list_sources", "jobscout_search_jobs"] }, prompts: { jobscout: [] } },
+        free: { upstreams: ["jobscout"], rpm: 8, tools: { jobscout: ["jobscout_list_sources", "jobscout_search_jobs"] }, prompts: { jobscout: [] }, resources: { jobscout: [] } },
         paid: { upstreams: ["jobscout"], rpm: 300 },
       },
     });
     gateway = createGateway(config, {
       logger: silentLogger,
-      env: { GATEWAY_STATIC_TOKENS: `${FREE}:e2e-free:free,${PAID}:e2e-paid:paid` },
+      env: { GATEWAY_STATIC_TOKENS: `${FREE}:e2e-free:free,${PAID}:e2e-paid:paid,${RESTRICTED}:e2e-restricted:free` },
       limiter: new TokenBucketLimiter(),
       audit: new AuditLog({ write: (line) => audit.push(line) }),
     });
@@ -133,8 +140,11 @@ void test("e2e: official MCP client through the gateway to the real JobScout HTT
     assert.ok(freeCaps.tools, "tools capability advertised");
     assert.equal(freeCaps.prompts, undefined, "free plan has no prompts, so prompts is not advertised");
 
-    const tools = (await free.client.listTools()).tools.map((t) => t.name).sort();
-    assert.deepEqual(tools, ["jobscout_list_sources", "jobscout_search_jobs"]);
+    assert.equal(freeCaps.resources, undefined, "free plan has no resource grant");
+    assert.equal(freeCaps.extensions, undefined, "free plan does not advertise an inaccessible app");
+    const freeTools = (await free.client.listTools()).tools;
+    assert.deepEqual(freeTools.map((t) => t.name).sort(), ["jobscout_list_sources", "jobscout_search_jobs"]);
+    assert.equal(freeTools.find((t) => t.name === "jobscout_search_jobs")?._meta?.ui, undefined);
 
     const sources = await free.client.callTool({ name: "jobscout_list_sources", arguments: {} });
     const listed = JSON.parse(textOf(sources)) as { sources: Array<{ id: string; enabled: boolean }> };
@@ -160,7 +170,28 @@ void test("e2e: official MCP client through the gateway to the real JobScout HTT
     const paid = clientFor(base, PAID);
     await paid.client.connect(paid.transport);
     assert.ok(paid.client.getServerCapabilities()?.prompts, "paid plan sees the prompts capability");
-    assert.deepEqual((await paid.client.listTools()).tools.map((t) => t.name).sort(), [...ALL_TOOLS].sort());
+    assert.ok(paid.client.getServerCapabilities()?.resources, "paid plan has resource capability");
+    assert.deepEqual(paid.client.getServerCapabilities()?.extensions, { [APP_EXTENSION]: { mimeTypes: [APP_MIME] } });
+    const paidTools = (await paid.client.listTools()).tools;
+    assert.deepEqual(paidTools.map((t) => t.name).sort(), [...ALL_TOOLS].sort());
+    assert.deepEqual(paidTools.find((t) => t.name === "jobscout_search_jobs")?._meta?.ui, { resourceUri: SEARCH_UI });
+    const resources = (await paid.client.listResources()).resources;
+    assert.ok(resources.some((r) => r.uri === SEARCH_UI && r.mimeType === APP_MIME));
+    const app = (await paid.client.readResource({ uri: SEARCH_UI })).contents[0];
+    assert.equal(app?.uri, SEARCH_UI);
+    assert.equal(app?.mimeType, APP_MIME);
+    assert.ok(app && "text" in app && app.text.includes("Waiting for MCP tool result."));
+    assert.ok(app && "text" in app && app.text.includes("ui/notifications/tool-result"));
+    assert.deepEqual(app?._meta?.ui, { csp: { connectDomains: [], resourceDomains: [], frameDomains: [], baseUriDomains: [] } });
+    const paidSearch = await paid.client.callTool({ name: "jobscout_search_jobs", arguments: { query: "engineer" } });
+    assert.match(textOf(paidSearch), /"setup_required": true/);
+    const restricted = await fetch(`${base}/mcp/jobscout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${RESTRICTED}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "resources/read", params: { uri: SEARCH_UI } }),
+    });
+    assert.equal(restricted.status, 403);
+    assert.match(await restricted.text(), /-32003/);
     assert.deepEqual((await paid.client.listPrompts()).prompts.map((p) => p.name).sort(), ["jobscout_find_jobs", "jobscout_setup"]);
     const prompt = await paid.client.getPrompt({ name: "jobscout_setup" });
     assert.match(JSON.stringify(prompt.messages), /jobscout_list_sources/);
@@ -169,11 +200,67 @@ void test("e2e: official MCP client through the gateway to the real JobScout HTT
     // The audit trail saw every one of those calls and never a token.
     const joined = audit.join("\n");
     assert.ok(audit.length >= 14);
-    assert.ok(!joined.includes(FREE) && !joined.includes(PAID));
+    assert.ok(!joined.includes(FREE) && !joined.includes(PAID) && !joined.includes(RESTRICTED));
+    assert.ok(!joined.includes("Waiting for MCP tool result."));
+    const appReads = audit.map((line) => JSON.parse(line) as { method: string; resource: string; subject: string; decision: string })
+      .filter((entry) => entry.method === "resources/read" && entry.resource === SEARCH_UI);
+    assert.ok(appReads.some((entry) => entry.subject === "e2e-paid" && entry.decision === "allow"));
+    assert.ok(appReads.some((entry) => entry.subject === "e2e-restricted" && entry.decision === "deny"));
     const decisions = audit.map((line) => (JSON.parse(line) as { decision: string }).decision);
     assert.ok(decisions.includes("allow") && decisions.includes("deny") && decisions.includes("rate_limited"));
   } finally {
     await gateway?.stop();
     await jobscout.stop();
+  }
+});
+
+
+void test("e2e: entitled real JobScout app data is delivered with structured provenance from a synthetic local feed", async () => {
+  // A local HTTP server provides invented public-feed data. No provider credentials or real
+  // listings are used and all other JobScout providers remain disabled.
+  let fetches = 0;
+  const feed = createHttpServer((_req, res) => {
+    fetches++;
+    res.writeHead(200, { "Content-Type": "application/rss+xml" });
+    res.end(`<?xml version="1.0"?><rss version="2.0"><channel>
+      <title>Synthetic fixture</title><link>https://example.invalid/</link>
+      <item><title>Fixture Studio: Platform Engineer</title><link>https://example.invalid/jobs/1</link>
+      <description>Invented platform engineering vacancy for testing.</description>
+      <region>Ireland</region><guid>example-job-1</guid><pubDate>Fri, 01 Jan 2027 12:00:00 GMT</pubDate></item>
+      </channel></rss>`);
+  });
+  await new Promise<void>((resolve) => feed.listen(0, "127.0.0.1", resolve));
+  const feedUrl = `http://127.0.0.1:${(feed.address() as AddressInfo).port}/fixture.xml`;
+  let jobscout: Awaited<ReturnType<typeof startJobScout>> | undefined;
+  let gateway: Gateway | undefined;
+  let client: Client | undefined;
+  try {
+    jobscout = await startJobScout(feedUrl);
+    const config = parseConfig({
+      version: 1, listen: { host: "127.0.0.1", port: 0 }, auth: { mode: "static" },
+      upstreams: { jobscout: { url: jobscout.url, tools_allow: ["jobscout_search_jobs"], resources_allow: ["ui://jobscout/"] } },
+      entitlements: { paid: { upstreams: ["jobscout"], rpm: 30 } },
+    });
+    gateway = createGateway(config, { logger: silentLogger, env: { GATEWAY_STATIC_TOKENS: `${PAID}:e2e-paid:paid` }, audit: new AuditLog({ write: () => undefined }) });
+    const connection = clientFor(`http://127.0.0.1:${await gateway.start()}`, PAID);
+    client = connection.client;
+    await client.connect(connection.transport);
+    const searchTool = (await client.listTools()).tools[0];
+    assert.deepEqual(searchTool?._meta?.ui, { resourceUri: SEARCH_UI });
+    assert.equal((await client.readResource({ uri: SEARCH_UI })).contents[0]?.mimeType, APP_MIME);
+    const result = await client.callTool({ name: "jobscout_search_jobs", arguments: { query: "engineer", sources: ["weworkremotely"] } });
+    assert.equal(result.isError, undefined);
+    const structured = result.structuredContent as { jobs: Array<{ title: string; company: string; provenance: Array<{ provider: string }> }>; providers_queried: string[] };
+    assert.deepEqual(structured.providers_queried, ["weworkremotely"]);
+    assert.equal(structured.jobs.length, 1);
+    assert.equal(structured.jobs[0]?.title, "Platform Engineer");
+    assert.equal(structured.jobs[0]?.company, "Fixture Studio");
+    assert.equal(structured.jobs[0]?.provenance[0]?.provider, "weworkremotely");
+    assert.equal(fetches, 1);
+  } finally {
+    await client?.close();
+    await gateway?.stop();
+    await jobscout?.stop();
+    await new Promise<void>((resolve, reject) => feed.close((err) => err ? reject(err) : resolve()));
   }
 });

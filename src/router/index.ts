@@ -117,9 +117,49 @@ function filterNamedList(payload: unknown, key: "tools" | "prompts", allowed: Re
   };
 }
 
-/** Drop tools the plan does not grant. Unknown shapes are passed through untouched. */
+const APP_EXTENSION = "io.modelcontextprotocol/ui";
+const APP_MIME_TYPE = "text/html;profile=mcp-app";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** MCP Apps discovery is opt-in via an explicit UI resource prefix on the caller's grant. */
+function hasUiGrant(grant: Grant): boolean {
+  return grant.resources.some((prefix) => prefix.startsWith("ui://"));
+}
+
+function appUriAllowed(grant: Grant, uri: unknown): boolean {
+  return typeof uri === "string" && uri.startsWith("ui://") && resourceAllowed(grant.resources.filter((prefix) => prefix.startsWith("ui://")), uri);
+}
+
+/**
+ * Remove a tool's inaccessible app references, including the legacy flat metadata key.
+ * Retain unrelated metadata (including UI visibility), so text/tool access is not changed.
+ * The upstream's payload is never mutated: another caller may have a different grant.
+ */
+function filterToolApp(tool: unknown, grant: Grant): unknown {
+  if (!isRecord(tool) || !isRecord(tool._meta)) return tool;
+  if (!(isRecord(tool._meta.ui) && "resourceUri" in tool._meta.ui) && !("ui/resourceUri" in tool._meta)) return tool;
+  const meta = { ...tool._meta };
+  if (isRecord(meta.ui) && "resourceUri" in meta.ui && !appUriAllowed(grant, meta.ui.resourceUri)) {
+    const ui = { ...meta.ui };
+    delete ui.resourceUri;
+    if (Object.keys(ui).length > 0) meta.ui = ui;
+    else delete meta.ui;
+  }
+  if ("ui/resourceUri" in meta && !appUriAllowed(grant, meta["ui/resourceUri"])) delete meta["ui/resourceUri"];
+  const filtered = { ...tool };
+  if (Object.keys(meta).length > 0) filtered._meta = meta;
+  else delete filtered._meta;
+  return filtered;
+}
+
+/** Drop ungranted tools and strip any MCP App reference not granted to this caller. */
 export function filterToolsList(payload: unknown, grant: Grant): unknown {
-  return filterNamedList(payload, "tools", grant.tools);
+  const filtered = filterNamedList(payload, "tools", grant.tools);
+  if (!isRecord(filtered) || !isRecord(filtered.result) || !Array.isArray(filtered.result.tools)) return filtered;
+  return { ...filtered, result: { ...filtered.result, tools: (filtered.result.tools as unknown[]).map((tool) => filterToolApp(tool, grant)) } };
 }
 
 /** Drop prompts the plan does not grant. Unknown shapes are passed through untouched. */
@@ -172,8 +212,9 @@ export function filterResourceTemplatesList(payload: unknown, grant: Grant): unk
  * Rewrite an initialize result so `capabilities` only advertises what the gateway routes for
  * this caller: `tools` (when the upstream offers it), `prompts` (only when the caller's grant
  * has at least one prompt) and `resources` (only when the grant has at least one prefix, and
- * never with `subscribe`, which the gateway does not route). `completions`, `logging`,
- * `experimental` and any capability the gateway does not know are dropped. Unknown shapes are
+ * never with `subscribe`, which the gateway does not route). The known MCP Apps extension is
+ * kept only when the upstream offers it and the plan has an explicit UI resource grant.
+ * `completions`, `logging`, `experimental` and unknown capabilities are dropped. Unknown shapes are
  * passed through untouched.
  */
 export function filterInitializeResult(payload: unknown, grant: Grant): unknown {
@@ -187,6 +228,14 @@ export function filterInitializeResult(payload: unknown, grant: Grant): unknown 
     if (caps.tools !== undefined) capabilities.tools = caps.tools;
     if (caps.prompts !== undefined && grant.prompts.size > 0) capabilities.prompts = caps.prompts;
     if (caps.resources !== undefined && grant.resources.length > 0) capabilities.resources = withoutSubscribe(caps.resources);
+    // Forward only the known MCP Apps extension and only to plans entitled to UI resources.
+    // Unknown extensions remain denied; do not infer a capability from a local resource grant.
+    if (caps.resources !== undefined && hasUiGrant(grant) && isRecord(caps.extensions)) {
+      const ui = caps.extensions[APP_EXTENSION];
+      if (isRecord(ui) && Array.isArray(ui.mimeTypes) && ui.mimeTypes.includes(APP_MIME_TYPE)) {
+        capabilities.extensions = { [APP_EXTENSION]: { mimeTypes: [APP_MIME_TYPE] } };
+      }
+    }
   }
   return { ...message, result: { ...message.result, capabilities } };
 }
