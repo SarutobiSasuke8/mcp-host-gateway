@@ -53,7 +53,7 @@ export interface StubUpstream {
  * forwarded. With `sse: true` it frames initialize and the list responses as text/event-stream.
  */
 export async function startStubUpstream(
-  options: { sse?: boolean; status?: number; capabilities?: Record<string, unknown> } = {},
+  options: { sse?: boolean; status?: number; capabilities?: Record<string, unknown>; tools?: Array<Record<string, unknown>> } = {},
 ): Promise<StubUpstream> {
   const received: StubUpstream["received"] = [];
   const server: Server = createServer((req, res) => {
@@ -102,7 +102,7 @@ export async function startStubUpstream(
           result = {};
           break;
         case "tools/list":
-          result = { tools: STUB_TOOLS };
+          result = { tools: options.tools ?? STUB_TOOLS };
           break;
         case "tools/call":
           result = { content: [{ type: "text", text: `called ${message.params?.name} with ${JSON.stringify(message.params?.arguments ?? {})}` }] };

@@ -30,7 +30,7 @@ client  ──Bearer──▶  gateway  ──▶  auth  ──▶  entitlement 
 | Entitlement | Identity to plan (JWT `plan` claim, or the static token entry) to allowed upstreams, tools, prompts and resource URI prefixes. Anything else gets `-32003` with HTTP 403 and a message naming the plan, upstream and tool, prompt or resource. Prompts and resources are deny by default: an upstream needs `prompts_allow` before any prompt is routed, and `resources_allow` before any resource is. |
 | Rate limit | Token bucket per identity (optionally per identity and upstream), capacity and refill set by the plan's `rpm`, kept in a `RateStore`: SQLite (WAL) shared across processes and restarts in production, in-memory for tests. Every authenticated call counts, including ones then refused. Over quota gets `-32029` with HTTP 429 and `Retry-After`. |
 | Router | Forwards `initialize`, `ping`, `tools/list`, `tools/call`, `notifications/initialized` and `notifications/cancelled` to the upstream over Streamable HTTP via `fetch`, plus `prompts/list` and `prompts/get` for upstreams with a `prompts_allow` list, and `resources/list`, `resources/templates/list` and `resources/read` for upstreams with a `resources_allow` list of URI prefixes. `tools/list`, `prompts/list`, `resources/list` and `resources/templates/list` results are filtered to the grant, whether the upstream answers in JSON or SSE framing. SSE answers are relayed event by event as they arrive (progress notifications reach the client during a long tool call), with the final result of `initialize` and the list methods re-shaped on the way through. `resources/subscribe` and `resources/unsubscribe` are never routed. A client that disconnects aborts the upstream request. Other methods get `-32601`. `Mcp-Session-Id` and `MCP-Protocol-Version` pass through both ways. HTTP `DELETE` (session end) is forwarded. |
-| Honest capabilities | The `initialize` result is rewritten per caller: `capabilities` keeps `tools`, `prompts` only when the caller's grant has at least one prompt, and `resources` only when the grant has at least one URI prefix (with `subscribe` removed, since the gateway does not route it). `completions`, `logging`, `experimental` and any unknown capability are dropped, so a client is never told about a method the gateway would refuse. |
+| Honest capabilities | The `initialize` result is rewritten per caller: `capabilities` keeps `tools`, `prompts` only when the caller's grant has at least one prompt, and `resources` only when the grant has at least one URI prefix (with `subscribe` removed, since the gateway does not route it). The known MCP Apps extension is preserved only when an upstream offers its HTML MIME type and the caller has an explicit UI resource prefix. Unknown extensions, `completions`, `logging` and `experimental` are dropped. |
 | Health | `GET /health` and `GET /ready`, no tenant data. |
 | Startup | Fails closed: missing config, missing issuer, unreachable JWKS, missing static tokens, missing upstreams, a plan naming an unknown upstream, tool, prompt or resource prefix, or a rate store that cannot be opened all stop the process with a non-zero exit. |
 | Logs | Operational log: JSON lines on stdout. Bearer tokens, JWTs, `Authorization` headers and secret-shaped keys are redacted. Bodies are never logged. |
@@ -116,6 +116,34 @@ The full annotated example is `examples/gateway.example.yaml`. Its JobScout tool
 Prompt rules mirror tool rules: a plan's `prompts` narrowing may only name prompts in that upstream's `prompts_allow`, and only for upstreams on that plan, or the config is rejected at startup. Unlike `tools`, a plan may narrow prompts to an empty list, which hides the `prompts` capability from that plan's callers.
 
 Resource rules follow the same pattern with URI prefixes instead of names. `resources_allow` is a list of plain string prefixes (no template braces, no whitespace); a resource is allowed when its URI starts with any of them, so end each prefix at a boundary the upstream's URIs respect, usually a trailing slash (`docs://public/` does not open `docs://publicity/`). `resources/list` is filtered to resources inside the prefixes, `resources/templates/list` to templates whose literal head (before the first `{`) is inside a prefix, and `resources/read` outside every prefix gets the same `-32003` as a tool outside the plan. A plan's `resources` narrowing may only list prefixes that equal or extend one of the upstream's, and an empty list hides the `resources` capability from that plan. `resources/subscribe` is never routed and `subscribe` is never advertised. Set `GATEWAY_CONFIG` to the file path (default `./gateway.yaml`).
+
+### MCP Apps (opt-in)
+
+The gateway supports discovery and authenticated resource reads for JobScout's interactive search review (JobScout v0.3.1 or later). It is not a UI renderer: the MCP client host owns the sandbox, CSP enforcement, tool-result delivery and any app-to-host permissions. No new action methods or outbound browser access are enabled.
+
+To explicitly enable the app for a plan, start JobScout with `JOBSCOUT_ENABLE_MCP_APPS=true`, and opt in to its UI resource namespace:
+
+```yaml
+upstreams:
+  jobscout:
+    # ... existing URL, tools and prompts ...
+    resources_allow: ["ui://jobscout/"]
+entitlements:
+  free:
+    upstreams: [jobscout]
+    rpm: 30
+    resources: { jobscout: [] }  # search remains usable as text, no app resource
+  paid:
+    upstreams: [jobscout]
+    rpm: 300
+    resources: { jobscout: ["ui://jobscout/"] }
+```
+
+This example is intentionally not an automatic change to the included deployment configuration. Omit the resource allowlist to keep the existing deny-by-default behaviour. A granted UI namespace allows reads of resources in that namespace; choose a namespace that the upstream reserves for approved app resources. The gateway applies the same authentication, resource entitlement, rate limit and audit trail to every UI resource read as to other routed methods.
+
+For an entitled caller the gateway preserves the upstream's `io.modelcontextprotocol/ui` capability with the `text/html;profile=mcp-app` MIME type. Tool discovery removes inaccessible `_meta.ui.resourceUri` and legacy `_meta["ui/resourceUri"]` references, while retaining unrelated metadata. Both JSON and SSE framing follow the same policy. Normal tool results remain unchanged, and the HTML, CSP metadata and MIME type of an allowed resource pass through to the host. Unknown extensions are never forwarded.
+
+The offline end-to-end tests use the real pinned JobScout package, fetch the actual HTML through the official MCP client, verify its metadata, perform a text search with all providers disabled, and prove that a restricted caller cannot fetch the same resource. A second test uses an invented local RSS feed to check the app's actual structured search data and provenance, without using a real provider or customer data.
 
 Environment variables are listed in `.env.example`. None are committed with values.
 

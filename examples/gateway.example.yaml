@@ -48,8 +48,10 @@ upstreams:
     # Prompts are deny by default. Without prompts_allow, prompts/* is not routed for this
     # upstream and the prompts capability is not advertised.
     prompts_allow: [jobscout_setup, jobscout_find_jobs]
-    # JobScout exposes no resources, so there is no resources_allow here: resources/* is not
-    # routed for this upstream and the resources capability is not advertised.
+    # JobScout MCP Apps is opt-in. The example stays text-only by default; to enable it,
+    # use JobScout v0.3.1+ with JOBSCOUT_ENABLE_MCP_APPS=true and explicitly grant the UI namespace.
+    # resources_allow: ["ui://jobscout/"]
+    # Also set resources: { jobscout: [] } on any plan that must remain text-only.
     # auth_header_env: JOBSCOUT_UPSTREAM_AUTH   # env var holding the full Authorization header value
     # timeout_ms: 30000
   source_pack:
